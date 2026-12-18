@@ -4,11 +4,12 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  ./protect-repos.sh [--dry-run] [--audit] [--format table|csv] <github-user-or-org>
+  ./protect-repos.sh [--dry-run] [--update] [--audit] [--format table|csv] <github-user-or-org>
 
 Examples:
   ./protect-repos.sh my-org
   ./protect-repos.sh --dry-run my-org
+  ./protect-repos.sh --update my-org   # also repair outdated rulesets
   ./protect-repos.sh --audit my-org
   ./protect-repos.sh --audit --format csv my-org
 
@@ -19,6 +20,7 @@ EOF
 }
 
 DRY_RUN=0
+UPDATE=0
 MODE="enforce"
 OUTPUT_FORMAT="table"
 
@@ -26,6 +28,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
       DRY_RUN=1
+      shift
+      ;;
+    --update)
+      UPDATE=1
       shift
       ;;
     --audit)
@@ -96,7 +102,7 @@ build_payload() {
     bypass_actors: [],
     conditions: {
       ref_name: {
-        include: ["refs/heads/*"],
+        include: ["~ALL"],
         exclude: []
       }
     },
@@ -107,36 +113,47 @@ build_payload() {
   }'
 }
 
-create_ruleset() {
+# Creates the ruleset, or replaces it when an id is given.
+write_ruleset() {
   local repo_owner="$1"
   local repo="$2"
+  local id="${3:-}"
+  local method="POST"
+  local path="repos/$repo_owner/$repo/rulesets"
+  local verb="create"
   local payload
   local created_id
+
+  if [[ -n "$id" ]]; then
+    method="PUT"
+    path="$path/$id"
+    verb="update"
+  fi
 
   payload="$(build_payload)"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "  DRY RUN: would create ruleset with payload:"
+    echo "  DRY RUN: would $verb ruleset with payload:"
     printf '%s\n' "$payload" | sed 's/^/    /'
     return 0
   fi
 
   created_id="$(
-    printf '%s' "$payload" | gh api -X POST "repos/$repo_owner/$repo/rulesets" \
+    printf '%s' "$payload" | gh api -X "$method" "$path" \
       -H "Accept: application/vnd.github+json" \
       -H "Content-Type: application/json" \
       -H "X-GitHub-Api-Version: $API_VERSION" \
       --input - \
       --jq '.id'
   )" || {
-    echo "  ERROR: failed to create ruleset for $repo_owner/$repo" >&2
+    echo "  ERROR: failed to $verb ruleset for $repo_owner/$repo" >&2
     return 1
   }
 
   if [[ -n "$created_id" ]]; then
-    echo "  OK: ruleset created: $created_id"
+    echo "  OK: ruleset ${verb}d: $created_id"
   else
-    echo "  OK: ruleset created"
+    echo "  OK: ruleset ${verb}d"
   fi
 }
 
@@ -157,7 +174,7 @@ get_ruleset_status() {
   stderr_file="$(mktemp)"
 
   gh_output="$(
-    gh api --paginate "repos/$repo_owner/$repo/rulesets" \
+    gh api --paginate "repos/$repo_owner/$repo/rulesets?includes_parents=false" \
       -H "Accept: application/vnd.github+json" \
       -H "X-GitHub-Api-Version: $API_VERSION" \
       --jq ".[] | select(.name == \"$RULESET_NAME\") | .id" \
@@ -181,7 +198,31 @@ get_ruleset_status() {
   local_existing_id="$gh_output"
 
   if [[ -n "$local_existing_id" ]]; then
-    printf 'protected\t%s\n' "$local_existing_id"
+    local_existing_id="${local_existing_id%%$'\n'*}"
+
+    # A matching name is not enough: the ruleset may be disabled, weakened, or
+    # use the old "refs/heads/*" pattern, which misses branches like feature/x.
+    if ! gh_output="$(
+      gh api "repos/$repo_owner/$repo/rulesets/$local_existing_id" \
+        -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: $API_VERSION" \
+        --jq '.enforcement == "active"
+          and .target == "branch"
+          and any((.conditions.ref_name.include // [])[]; . == "~ALL")
+          and ((.conditions.ref_name.exclude // []) == [])
+          and ((.bypass_actors // []) == [])
+          and any((.rules // [])[]; .type == "non_fast_forward")
+          and any((.rules // [])[]; .type == "deletion")'
+    )"; then
+      printf 'error\t-\n'
+      return 1
+    fi
+
+    if [[ "$gh_output" == "true" ]]; then
+      printf 'protected\t%s\n' "$local_existing_id"
+    else
+      printf 'outdated\t%s\n' "$local_existing_id"
+    fi
     return 0
   fi
 
@@ -228,12 +269,21 @@ process_repo() {
     return 0
   fi
 
+  if [[ "$status" == "outdated" ]]; then
+    if [[ "$UPDATE" -eq 1 ]]; then
+      write_ruleset "$repo_owner" "$repo" "$detail"
+      return
+    fi
+    echo "  OUTDATED: ruleset $detail does not fully protect this repo. Rerun with --update to replace it." >&2
+    return 1
+  fi
+
   if [[ "$status" == "blocked_by_plan" ]]; then
     echo "  ERROR: rulesets unavailable for this repository plan" >&2
     return 1
   fi
 
-  if ! create_ruleset "$repo_owner" "$repo"; then
+  if ! write_ruleset "$repo_owner" "$repo"; then
     return 1
   fi
 }

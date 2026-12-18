@@ -66,7 +66,7 @@ The script creates a repository ruleset with:
 - `non_fast_forward` to block force pushes
 - `deletion` to block branch deletion
 
-It targets all branches and works as an idempotent enforcement pass across a user or organization.
+It targets all branches (`~ALL`, including nested names such as `feature/x`) and works as an idempotent enforcement pass across a user or organization.
 
 That means even if an AI-driven workflow attempts a destructive branch rewrite, GitHub can reject it before damage spreads.
 
@@ -101,6 +101,7 @@ Dry run first if you want to inspect behavior:
 
 ```bash
 ./protect-repos.sh --dry-run my-org
+./protect-repos.sh --update --dry-run my-org
 ./protect-repos.sh --audit my-org
 ./protect-repos.sh --audit --format csv my-org
 ```
@@ -110,13 +111,15 @@ Dry run first if you want to inspect behavior:
 1. Lists up to 1000 non-archived repositories for the given user or org
 2. Filters to repos where your GitHub account can administer settings
 3. Checks whether the ruleset already exists
-4. Creates it only when missing
+4. Creates it when missing
+5. Reports it as outdated when it is disabled, weakened or misses branches; `--update` replaces it
 
 That makes repeated runs safe and useful for audits.
 
 Audit mode reports which repositories are:
 
 - `protected`
+- `outdated`
 - `missing`
 - `blocked_by_plan`
 - `error`
@@ -173,6 +176,12 @@ It also does not bypass GitHub plan limits for private repositories.
 
 It also does not assume that AI instructions are reliable protection. A markdown policy or system prompt can reduce mistakes, but it cannot replace server-side enforcement.
 
+It also does not stop a token with admin rights from editing or deleting the ruleset itself. The rule stops a stray `git push --force`. To stop a determined or confused agent, give it a token without admin rights and run this script with a separate one.
+
+## Upgrading from the May 2026 version
+
+The first version targeted `refs/heads/*`. In GitHub's patterns `*` does not match `/`, so branches such as `feature/x` were not protected. Run `./protect-repos.sh --audit <owner>` to find affected repositories and `./protect-repos.sh --update <owner>` to fix them.
+
 ## Files
 
 - [protect-repos.sh](./protect-repos.sh): CLI script
@@ -180,6 +189,5 @@ It also does not assume that AI instructions are reliable protection. A markdown
 
 ## Next improvements
 
-- audit mode with JSON or CSV output
-- update mode for existing but mismatched rulesets
+- JSON output for audit mode
 - org-wide policy bundles beyond force-push protection
