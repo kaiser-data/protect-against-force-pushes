@@ -1,6 +1,6 @@
 # protect-against-force-pushes
 
-Mass-apply GitHub rulesets that block force pushes and branch deletions across every repository you administer.
+Mass-apply GitHub rulesets that block force pushes and default-branch deletion across every repository you administer.
 
 If an AI agent, CLI workflow, or bulk script can touch all your repos, one bad command can too. This script adds a server-side safety rail behind that power.
 
@@ -61,12 +61,12 @@ The core idea is simple: do not rely on the caller to be careful. Put protection
 
 ## What it protects
 
-The script creates a repository ruleset with:
+The script creates two repository rulesets:
 
-- `non_fast_forward` to block force pushes
-- `deletion` to block branch deletion
+- `Block force pushes on all branches`: `non_fast_forward` on `~ALL`, including nested names such as `feature/x`
+- `Block deletion of the default branch`: `deletion` on `~DEFAULT_BRANCH`
 
-It targets all branches (`~ALL`, including nested names such as `feature/x`) and works as an idempotent enforcement pass across a user or organization.
+Other branches can still be deleted, so cleaning up merged branches keeps working. It works as an idempotent enforcement pass across a user or organization.
 
 That means even if an AI-driven workflow attempts a destructive branch rewrite, GitHub can reject it before damage spreads.
 
@@ -110,9 +110,9 @@ Dry run first if you want to inspect behavior:
 
 1. Lists up to 1000 non-archived repositories for the given user or org
 2. Filters to repos where your GitHub account can administer settings
-3. Checks whether the ruleset already exists
-4. Creates it when missing
-5. Reports it as outdated when it is disabled, weakened or misses branches; `--update` replaces it
+3. Checks whether each of the two rulesets already exists
+4. Creates the missing ones
+5. Reports a ruleset as outdated when it is disabled, weakened or does not match the current policy; `--update` replaces it, including any rules added to it by hand
 
 That makes repeated runs safe and useful for audits.
 
@@ -124,14 +124,16 @@ Audit mode reports which repositories are:
 - `blocked_by_plan`
 - `error`
 
+A repository counts as `protected` only when both rulesets are in place. The detail column shows their ids as `deletion/force-push`.
+
 ## Example output
 
 ```text
 Repo: acme/api
+  Block deletion of the default branch
   OK: ruleset already exists: 123456
-
-Repo: acme/frontend
-  OK: ruleset created: 789012
+  Block force pushes on all branches
+  OK: ruleset already exists: 123457
 ```
 
 ## Why server-side rules matter
@@ -176,11 +178,13 @@ It also does not bypass GitHub plan limits for private repositories.
 
 It also does not assume that AI instructions are reliable protection. A markdown policy or system prompt can reduce mistakes, but it cannot replace server-side enforcement.
 
+It also does not stop someone with write access from deleting a branch other than the default one, or from deleting it and pushing a rewritten version under the same name.
+
 It also does not stop a token with admin rights from editing or deleting the ruleset itself. The rule stops a stray `git push --force`. To stop a determined or confused agent, give it a token without admin rights and run this script with a separate one.
 
 ## Upgrading from the May 2026 version
 
-The first version targeted `refs/heads/*`. In GitHub's patterns `*` does not match `/`, so branches such as `feature/x` were not protected. Run `./protect-repos.sh --audit <owner>` to find affected repositories and `./protect-repos.sh --update <owner>` to fix them.
+The first version targeted `refs/heads/*`. In GitHub's patterns `*` does not match `/`, so branches such as `feature/x` were not protected. It also blocked deletion of every branch it matched, which got in the way of cleaning up merged branches. Run `./protect-repos.sh --audit <owner>` to find affected repositories and `./protect-repos.sh --update <owner>` to fix them.
 
 ## Files
 

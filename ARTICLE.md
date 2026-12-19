@@ -50,7 +50,7 @@ If a model has live credentials, then a markdown file, prompt, or policy note is
 This project applies a GitHub repository ruleset to every repository you administer and blocks:
 
 - force pushes
-- branch deletions
+- deletion of the default branch
 
 That means even if an AI agent, generated script, or operator-assisted workflow attempts a dangerous history rewrite, GitHub rejects it at the policy layer.
 

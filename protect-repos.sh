@@ -91,24 +91,43 @@ if [[ "$OUTPUT_FORMAT" != "table" && "$OUTPUT_FORMAT" != "csv" ]]; then
   exit 1
 fi
 
-RULESET_NAME="Block force pushes on all branches"
 API_VERSION="2026-03-10"
 
+# A ruleset has one branch pattern for all its rules, so each policy needs its
+# own. "deletion" comes first: --update then protects the default branch before
+# it drops the old deletion rule that covered every branch.
+POLICIES=(deletion force_push)
+
+ruleset_name() {
+  case "$1" in
+    force_push) echo "Block force pushes on all branches" ;;
+    deletion) echo "Block deletion of the default branch" ;;
+  esac
+}
+
 build_payload() {
-  jq -n --arg name "$RULESET_NAME" '{
+  local policy="$1"
+  local include="~ALL"
+  local rule="non_fast_forward"
+
+  if [[ "$policy" == "deletion" ]]; then
+    include="~DEFAULT_BRANCH"
+    rule="deletion"
+  fi
+
+  jq -n --arg name "$(ruleset_name "$policy")" --arg include "$include" --arg rule "$rule" '{
     name: $name,
     target: "branch",
     enforcement: "active",
     bypass_actors: [],
     conditions: {
       ref_name: {
-        include: ["~ALL"],
+        include: [$include],
         exclude: []
       }
     },
     rules: [
-      { type: "non_fast_forward" },
-      { type: "deletion" }
+      { type: $rule }
     ]
   }'
 }
@@ -117,7 +136,8 @@ build_payload() {
 write_ruleset() {
   local repo_owner="$1"
   local repo="$2"
-  local id="${3:-}"
+  local policy="$3"
+  local id="${4:-}"
   local method="POST"
   local path="repos/$repo_owner/$repo/rulesets"
   local verb="create"
@@ -130,7 +150,7 @@ write_ruleset() {
     verb="update"
   fi
 
-  payload="$(build_payload)"
+  payload="$(build_payload "$policy")"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "  DRY RUN: would $verb ruleset with payload:"
@@ -157,8 +177,12 @@ write_ruleset() {
   fi
 }
 
+# shellcheck disable=SC2016 # $include and $rules are jq variables.
 get_ruleset_status() {
   local full="$1"
+  local policy="$2"
+  local name
+  local policy_check
   local local_existing_id=""
   local stderr_file
   local repo_owner
@@ -171,13 +195,25 @@ get_ruleset_status() {
   repo_owner="${full%%/*}"
   repo="${full#*/}"
 
+  name="$(ruleset_name "$policy")"
+
+  if [[ "$policy" == "deletion" ]]; then
+    policy_check='any($include[]; . == "~DEFAULT_BRANCH" or . == "~ALL")
+      and any($rules[]; . == "deletion")'
+  else
+    # A deletion rule here would apply to every branch and block routine cleanup.
+    policy_check='any($include[]; . == "~ALL")
+      and any($rules[]; . == "non_fast_forward")
+      and all($rules[]; . != "deletion")'
+  fi
+
   stderr_file="$(mktemp)"
 
   gh_output="$(
     gh api --paginate "repos/$repo_owner/$repo/rulesets?includes_parents=false" \
       -H "Accept: application/vnd.github+json" \
       -H "X-GitHub-Api-Version: $API_VERSION" \
-      --jq ".[] | select(.name == \"$RULESET_NAME\") | .id" \
+      --jq ".[] | select(.name == \"$name\") | .id" \
       2>"$stderr_file"
   )" || gh_status=$?
 
@@ -201,18 +237,18 @@ get_ruleset_status() {
     local_existing_id="${local_existing_id%%$'\n'*}"
 
     # A matching name is not enough: the ruleset may be disabled, weakened, or
-    # use the old "refs/heads/*" pattern, which misses branches like feature/x.
+    # written by an older version of this script.
     if ! gh_output="$(
       gh api "repos/$repo_owner/$repo/rulesets/$local_existing_id" \
         -H "Accept: application/vnd.github+json" \
         -H "X-GitHub-Api-Version: $API_VERSION" \
-        --jq '.enforcement == "active"
+        --jq '(.conditions.ref_name.include // []) as $include
+          | [(.rules // [])[].type] as $rules
+          | .enforcement == "active"
           and .target == "branch"
-          and any((.conditions.ref_name.include // [])[]; . == "~ALL")
           and ((.conditions.ref_name.exclude // []) == [])
           and ((.bypass_actors // []) == [])
-          and any((.rules // [])[]; .type == "non_fast_forward")
-          and any((.rules // [])[]; .type == "deletion")'
+          and '"$policy_check"
     )"; then
       printf 'error\t-\n'
       return 1
@@ -241,68 +277,94 @@ print_audit_row() {
   fi
 }
 
-process_repo() {
+process_policy() {
   local full="$1"
+  local policy="$2"
+  local repo_owner="${full%%/*}"
+  local repo="${full#*/}"
+  local name
   local status_detail
   local status
   local detail
-  local repo_owner
-  local repo
 
-  [[ -z "$full" ]] && return 0
+  name="$(ruleset_name "$policy")"
+  echo "  $name"
 
-  repo_owner="${full%%/*}"
-  repo="${full#*/}"
-
-  echo "Repo: $full"
-
-  status_detail="$(get_ruleset_status "$full")" || {
-    echo "  ERROR: failed to list rulesets for $full" >&2
+  status_detail="$(get_ruleset_status "$full" "$policy")" || {
+    echo "  ERROR: failed to read rulesets for $full" >&2
     return 1
   }
 
   status="${status_detail%%$'\t'*}"
   detail="${status_detail#*$'\t'}"
 
-  if [[ "$status" == "protected" ]]; then
-    echo "  OK: ruleset already exists: $detail"
-    return 0
-  fi
+  case "$status" in
+    protected)
+      echo "  OK: ruleset already exists: $detail"
+      ;;
+    missing)
+      write_ruleset "$repo_owner" "$repo" "$policy"
+      ;;
+    outdated)
+      if [[ "$UPDATE" -eq 1 ]]; then
+        write_ruleset "$repo_owner" "$repo" "$policy" "$detail"
+      else
+        echo "  OUTDATED: ruleset $detail does not match the current policy. Rerun with --update to replace it." >&2
+        return 1
+      fi
+      ;;
+    blocked_by_plan)
+      echo "  ERROR: rulesets unavailable for this repository plan" >&2
+      return 1
+      ;;
+    *)
+      echo "  ERROR: unexpected status '$status' for $full" >&2
+      return 1
+      ;;
+  esac
+}
 
-  if [[ "$status" == "outdated" ]]; then
-    if [[ "$UPDATE" -eq 1 ]]; then
-      write_ruleset "$repo_owner" "$repo" "$detail"
-      return
-    fi
-    echo "  OUTDATED: ruleset $detail does not fully protect this repo. Rerun with --update to replace it." >&2
-    return 1
-  fi
+process_repo() {
+  local full="$1"
+  local policy
 
-  if [[ "$status" == "blocked_by_plan" ]]; then
-    echo "  ERROR: rulesets unavailable for this repository plan" >&2
-    return 1
-  fi
+  echo "Repo: $full"
 
-  if ! write_ruleset "$repo_owner" "$repo"; then
-    return 1
-  fi
+  # Stop at the first failure, so the old all-branch deletion rule is never
+  # removed while the default branch still lacks its own.
+  for policy in "${POLICIES[@]}"; do
+    process_policy "$full" "$policy" || return 1
+  done
 }
 
 audit_repo() {
   local full="$1"
+  local policy
   local status_detail
   local status
-  local detail
+  local combined=""
+  local details=""
 
-  [[ -z "$full" ]] && return 0
+  for policy in "${POLICIES[@]}"; do
+    status_detail="$(get_ruleset_status "$full" "$policy")" || true
+    status="${status_detail%%$'\t'*}"
+    details="${details:+$details/}${status_detail#*$'\t'}"
 
-  status_detail="$(get_ruleset_status "$full")" || true
-  status="${status_detail%%$'\t'*}"
-  detail="${status_detail#*$'\t'}"
+    if [[ "$status" == "error" || "$status" == "blocked_by_plan" ]]; then
+      combined="$status"
+      details="-"
+      break
+    elif [[ -z "$combined" || "$combined" == "$status" ]]; then
+      combined="$status"
+    else
+      # One ruleset is fine and the other is not.
+      combined="outdated"
+    fi
+  done
 
-  print_audit_row "$full" "$status" "$detail"
+  print_audit_row "$full" "$combined" "$details"
 
-  if [[ "$status" == "error" ]]; then
+  if [[ "$combined" == "error" ]]; then
     return 1
   fi
 }
