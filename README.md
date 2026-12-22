@@ -7,7 +7,10 @@
 **A small script that turns on GitHub rulesets across all your repositories:**
 **force pushes blocked on every branch, deletion blocked on the default branch.**
 
-<img src="./assets/poster-git-push-force.jpg" width="380" alt="Poster. Top: One command, git push --force. Bottom: GitHub says no, followed by the ruleset: Block force pushes on all branches, rule non_fast_forward, branches ~ALL, bypass actors none.">
+<img src="./assets/drinking-bird-enter.jpg" width="49%" alt="Generated image. A drinking bird toy keeps pecking the Enter key. The monitor behind it shows Allow? y six times, then git push --force.">
+<img src="./assets/poster-git-push-force.jpg" width="49%" alt="Poster. Top: One command, git push --force. Bottom: GitHub says no, followed by the ruleset: Block force pushes on all branches, rule non_fast_forward, branches ~ALL, bypass actors none.">
+
+*Someone, or something, will press Enter once too often.*
 
 </div>
 
