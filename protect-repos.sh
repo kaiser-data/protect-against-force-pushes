@@ -4,7 +4,8 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  ./protect-repos.sh [--dry-run] [--update] [--audit] [--format table|csv] <github-user-or-org>
+  ./protect-repos.sh [--dry-run] [--update] [--audit] [--format table|csv]
+                     [--exclude <pattern>]... <github-user-or-org>
 
 Examples:
   ./protect-repos.sh my-org
@@ -12,9 +13,17 @@ Examples:
   ./protect-repos.sh --update my-org   # also repair outdated rulesets
   ./protect-repos.sh --audit my-org
   ./protect-repos.sh --audit --format csv my-org
+  ./protect-repos.sh --exclude 'feature/**/*' my-org
+
+Options:
+  --exclude <pattern>  Allow force pushes on matching branches. Repeatable.
+                       Quote it. 'feature/*' matches feature/x only,
+                       'feature/**/*' also matches feature/x/y.
+                       Pass the same patterns to --audit and --update.
 
 Requirements:
   - gh CLI installed and authenticated
+  - jq installed
   - Permission to administer the target repositories
 EOF
 }
@@ -23,6 +32,27 @@ DRY_RUN=0
 UPDATE=0
 MODE="enforce"
 OUTPUT_FORMAT="table"
+EXCLUDES=""
+
+# Audits only read, so several repositories can be checked at once.
+AUDIT_JOBS=5
+
+add_exclude() {
+  local pattern="${1#refs/heads/}"
+
+  case "$pattern" in
+    ""|-*)
+      echo "Error: --exclude requires a branch pattern." >&2
+      exit 1
+      ;;
+    "~"*|"*"|"**"|"**/*")
+      echo "Error: --exclude '$pattern' could leave the default branch open to force pushes." >&2
+      exit 1
+      ;;
+  esac
+
+  EXCLUDES="${EXCLUDES}refs/heads/$pattern"$'\n'
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -44,6 +74,10 @@ while [[ $# -gt 0 ]]; do
         echo "Error: --format requires a value." >&2
         exit 1
       fi
+      shift 2
+      ;;
+    --exclude)
+      add_exclude "${2:-}"
       shift 2
       ;;
     -h|--help)
@@ -93,6 +127,9 @@ fi
 
 API_VERSION="2026-03-10"
 
+# Sorted, so the order of the --exclude options does not matter.
+EXCLUDE_JSON="$(printf '%s' "$EXCLUDES" | jq -Rnc '[inputs] | unique')"
+
 # A ruleset has one branch pattern for all its rules, so each policy needs its
 # own. "deletion" comes first: --update then protects the default branch before
 # it drops the old deletion rule that covered every branch.
@@ -109,13 +146,15 @@ build_payload() {
   local policy="$1"
   local include="~ALL"
   local rule="non_fast_forward"
+  local exclude="$EXCLUDE_JSON"
 
   if [[ "$policy" == "deletion" ]]; then
     include="~DEFAULT_BRANCH"
+    exclude="[]"
     rule="deletion"
   fi
 
-  jq -n --arg name "$(ruleset_name "$policy")" --arg include "$include" --arg rule "$rule" '{
+  jq -n --arg name "$(ruleset_name "$policy")" --arg include "$include" --arg rule "$rule" --argjson exclude "$exclude" '{
     name: $name,
     target: "branch",
     enforcement: "active",
@@ -123,7 +162,7 @@ build_payload() {
     conditions: {
       ref_name: {
         include: [$include],
-        exclude: []
+        exclude: $exclude
       }
     },
     rules: [
@@ -177,23 +216,50 @@ write_ruleset() {
   fi
 }
 
+# Reads the ids and names of a repository's rulesets once for all policies.
+# Sets RULESETS and RULESETS_STATE (ok, blocked_by_plan or error).
+load_rulesets() {
+  local full="$1"
+  local stderr_file
+
+  RULESETS=""
+  RULESETS_STATE="ok"
+  stderr_file="$(mktemp)"
+
+  if ! RULESETS="$(
+    gh api --paginate "repos/$full/rulesets?includes_parents=false&per_page=100" \
+      -H "Accept: application/vnd.github+json" \
+      -H "X-GitHub-Api-Version: $API_VERSION" \
+      --jq '.[] | "\(.id)\t\(.name)"' \
+      2>"$stderr_file"
+  )"; then
+    if grep -q "Upgrade to GitHub Pro or make this repository public" "$stderr_file"; then
+      RULESETS_STATE="blocked_by_plan"
+    else
+      RULESETS_STATE="error"
+      cat "$stderr_file" >&2
+    fi
+  fi
+
+  rm -f "$stderr_file"
+}
+
+# Needs load_rulesets to have run for the same repository.
 # shellcheck disable=SC2016 # $include and $rules are jq variables.
 get_ruleset_status() {
   local full="$1"
   local policy="$2"
   local name
   local policy_check
-  local local_existing_id=""
-  local stderr_file
-  local repo_owner
-  local repo
+  local exclude="[]"
+  local local_existing_id
   local gh_output
-  local gh_status=0
 
-  [[ -z "$full" ]] && return 0
-
-  repo_owner="${full%%/*}"
-  repo="${full#*/}"
+  if [[ "$RULESETS_STATE" != "ok" ]]; then
+    printf '%s\t-\n' "$RULESETS_STATE"
+    [[ "$RULESETS_STATE" == "blocked_by_plan" ]]
+    return
+  fi
 
   name="$(ruleset_name "$policy")"
 
@@ -201,37 +267,16 @@ get_ruleset_status() {
     policy_check='any($include[]; . == "~DEFAULT_BRANCH" or . == "~ALL")
       and any($rules[]; . == "deletion")'
   else
+    exclude="$EXCLUDE_JSON"
     # A deletion rule here would apply to every branch and block routine cleanup.
     policy_check='any($include[]; . == "~ALL")
       and any($rules[]; . == "non_fast_forward")
       and all($rules[]; . != "deletion")'
   fi
 
-  stderr_file="$(mktemp)"
-
-  gh_output="$(
-    gh api --paginate "repos/$repo_owner/$repo/rulesets?includes_parents=false" \
-      -H "Accept: application/vnd.github+json" \
-      -H "X-GitHub-Api-Version: $API_VERSION" \
-      --jq ".[] | select(.name == \"$name\") | .id" \
-      2>"$stderr_file"
-  )" || gh_status=$?
-
-  if (( gh_status != 0 )); then
-    if grep -q "Upgrade to GitHub Pro or make this repository public" "$stderr_file"; then
-      rm -f "$stderr_file"
-      printf 'blocked_by_plan\t-\n'
-      return 0
-    fi
-
-    cat "$stderr_file" >&2
-    rm -f "$stderr_file"
-    printf 'error\t-\n'
-    return 1
-  fi
-
-  rm -f "$stderr_file"
-  local_existing_id="$gh_output"
+  local_existing_id="$(
+    awk -F '\t' -v name="$name" '$2 == name && !found { print $1; found = 1 }' <<<"$RULESETS"
+  )"
 
   if [[ -n "$local_existing_id" ]]; then
     local_existing_id="${local_existing_id%%$'\n'*}"
@@ -239,14 +284,14 @@ get_ruleset_status() {
     # A matching name is not enough: the ruleset may be disabled, weakened, or
     # written by an older version of this script.
     if ! gh_output="$(
-      gh api "repos/$repo_owner/$repo/rulesets/$local_existing_id" \
+      gh api "repos/$full/rulesets/$local_existing_id" \
         -H "Accept: application/vnd.github+json" \
         -H "X-GitHub-Api-Version: $API_VERSION" \
         --jq '(.conditions.ref_name.include // []) as $include
           | [(.rules // [])[].type] as $rules
           | .enforcement == "active"
           and .target == "branch"
-          and ((.conditions.ref_name.exclude // []) == [])
+          and ((.conditions.ref_name.exclude // []) | unique) == '"$exclude"'
           and ((.bypass_actors // []) == [])
           and '"$policy_check"
     )"; then
@@ -329,6 +374,7 @@ process_repo() {
   local policy
 
   echo "Repo: $full"
+  load_rulesets "$full"
 
   # Stop at the first failure, so the old all-branch deletion rule is never
   # removed while the default branch still lacks its own.
@@ -344,6 +390,8 @@ audit_repo() {
   local status
   local combined=""
   local details=""
+
+  load_rulesets "$full"
 
   for policy in "${POLICIES[@]}"; do
     status_detail="$(get_ruleset_status "$full" "$policy")" || true
@@ -377,6 +425,47 @@ list_repos() {
     --jq '.[] | select(.viewerCanAdminister == true) | .nameWithOwner'
 }
 
+# Audits a batch in parallel, then prints it in the original order.
+audit_batch() {
+  local i=0
+  local full
+
+  for full in "$@"; do
+    (
+      status=0
+      audit_repo "$full" >"$AUDIT_DIR/$i" || status=1
+      echo "$status" >"$AUDIT_DIR/$i.status"
+    ) &
+    i=$((i + 1))
+  done
+  wait
+
+  i=0
+  for full in "$@"; do
+    cat "$AUDIT_DIR/$i"
+    if [[ "$(cat "$AUDIT_DIR/$i.status")" != "0" ]]; then
+      failures=$((failures + 1))
+    fi
+    rm -f "$AUDIT_DIR/$i" "$AUDIT_DIR/$i.status"
+    i=$((i + 1))
+  done
+}
+
+if ! REPO_LIST="$(list_repos)"; then
+  echo "Error: could not list repositories for $OWNER." >&2
+  exit 1
+fi
+
+REPOS=()
+while IFS= read -r full; do
+  [[ -z "$full" ]] || REPOS+=("$full")
+done <<<"$REPO_LIST"
+
+if (( ${#REPOS[@]} == 0 )); then
+  echo "No repositories found for $OWNER that you can administer." >&2
+  exit 0
+fi
+
 failures=0
 
 if [[ "$MODE" == "audit" ]]; then
@@ -387,19 +476,20 @@ if [[ "$MODE" == "audit" ]]; then
   fi
 fi
 
-while IFS= read -r full; do
-  [[ -z "$full" ]] && continue
+if [[ "$MODE" == "audit" ]]; then
+  AUDIT_DIR="$(mktemp -d)"
+  trap 'rm -rf "$AUDIT_DIR"' EXIT
 
-  if [[ "$MODE" == "audit" ]]; then
-    if ! audit_repo "$full"; then
-      failures=$((failures + 1))
-    fi
-  else
+  for (( start = 0; start < ${#REPOS[@]}; start += AUDIT_JOBS )); do
+    audit_batch "${REPOS[@]:start:AUDIT_JOBS}"
+  done
+else
+  for full in "${REPOS[@]}"; do
     if ! process_repo "$full"; then
       failures=$((failures + 1))
     fi
-  fi
-done < <(list_repos)
+  done
+fi
 
 if (( failures > 0 )); then
   echo "Completed with $failures failure(s)." >&2

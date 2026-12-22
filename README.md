@@ -62,6 +62,7 @@ The script covers up to 1000 non-archived repositories per run, and only those y
 | `--audit` | Reports the status of every repository. Read-only. |
 | `--audit --format csv` | The same report as CSV. |
 | `--dry-run` | Shows what would be written, without writing it. Combine with `--update` to preview repairs. |
+| `--exclude <pattern>` | Allows force pushes on matching branches. Repeatable, see below. |
 | `--update` | Also replaces outdated rulesets. Any rules you added to them by hand are lost. |
 
 | Audit status | Meaning | Fix |
@@ -73,6 +74,20 @@ The script covers up to 1000 non-archived repositories per run, and only those y
 | `error` | GitHub could not be read | Check the message and your access |
 
 The detail column shows the ruleset ids as `deletion/force-push`.
+
+### Allow force pushes on feature branches
+
+By default, force pushes are blocked on every branch, so a rebased feature branch cannot be pushed again. If your team rebases, exclude those branches:
+
+```bash
+./protect-repos.sh --exclude 'feature/**/*' --exclude 'fix/**/*' <your-user-or-org>
+```
+
+- **Quote the pattern.** `feature/*` matches `feature/x` only; `feature/**/*` also matches `feature/x/y`.
+- **Use the same patterns every time.** The script does not store them. Without them, `--audit` reports these repositories as `outdated` and `--update` removes the exclusions.
+- **Already protected repositories** need `--update` as well to pick up a new exclusion.
+- **Keep patterns narrow.** A pattern that matches your default branch would allow force pushes there. The script only rejects obvious catch-alls such as `*`.
+- The ruleset keeps its name, `Block force pushes on all branches`, even with exclusions.
 
 ## What it does not stop
 
